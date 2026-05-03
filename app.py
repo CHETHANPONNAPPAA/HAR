@@ -1,11 +1,14 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, render_template, send_from_directory
 import numpy as np
 from tensorflow.keras.models import load_model
+from pre_process import load_data
+import os
 
 # Load model once
-model = load_model("model/har_model.h5")
+model_path = "model/har_model.h5"
+model = load_model(model_path)
 
-app = Flask(__name__)
+app = Flask(__name__, static_folder='static', template_folder='templates')
 
 # Activity labels
 activities = [
@@ -13,9 +16,21 @@ activities = [
     "Sitting", "Standing", "Laying"
 ]
 
+# Load test data for samples
+_, X_test, _, _ = load_data()
+
 @app.route('/')
 def home():
-    return "HAR Model API Running"
+    return render_template('index.html')
+
+@app.route('/sample', methods=['GET'])
+def get_sample():
+    idx = np.random.randint(0, len(X_test))
+    sample = X_test[idx]
+    return jsonify({
+        "data": sample.tolist(),
+        "index": int(idx)
+    })
 
 @app.route('/predict', methods=['POST'])
 def predict():
@@ -31,11 +46,12 @@ def predict():
 
         return jsonify({
             "activity": activities[result],
-            "class": result
+            "class": result,
+            "confidence": float(np.max(prediction))
         })
 
     except Exception as e:
         return jsonify({"error": str(e)})
 
 if __name__ == '__main__':
-    app.run(debug=True)
+    app.run(debug=True, port=5000)

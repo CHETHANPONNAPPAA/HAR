@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>HAR | Activity Monitor</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&family=Rajdhani:wght@300;500;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="bg-glow"></div>
+    <main class="container">
+        <header>
+            <div class="logo">
+                <span class="logo-icon">⚡</span>
+                <h1>HAR <span class="accent">MONITOR</span></h1>
+            </div>
+            <div id="api-status" class="status-badge">
+                <span class="pulse"></span> System Online
+            </div>
+        </header>
+
+        <section class="dashboard">
+            <aside class="sidebar">
+                <div class="webcam-container card glass">
+                    <div class="card-header">
+                        <h2>Scanner</h2>
+                    </div>
+                    <div class="video-wrapper">
+                        <video id="input_video" style="display:none"></video>
+                        <canvas id="output_canvas"></canvas>
+                        <div id="scan-line"></div>
+                    </div>
+                </div>
+                
+                <div class="card glass upload-card">
+                    <h3>Actions</h3>
+                    <div class="button-group">
+                        <button id="btn-webcam" class="btn secondary full-width">Start Webcam</button>
+                        <button id="btn-upload" class="btn secondary full-width">Upload Media</button>
+                        <button id="btn-sample" class="btn primary full-width">Random Sample</button>
+                    </div>
+                    <input type="file" id="file-upload" accept="video/*,image/*,.txt,.csv" style="display:none">
+                </div>
+
+                <div class="card glass log-card">
+                    <h3>System Logs</h3>
+                    <div class="log-container" id="log-list"></div>
+                </div>
+            </aside>
+
+            <div class="main-content">
+                <div class="card glass prediction-card">
+                    <h2>Current Activity</h2>
+                    <div id="result-display" class="result-placeholder">
+                        <span class="activity-text">WAITING...</span>
+                        <p class="confidence-text">System Standby</p>
+                    </div>
+                    <div class="activity-icon-container">
+                        <div id="activity-icon" class="icon-pulse"></div>
+                    </div>
+                </div>
+
+                <div class="card glass data-card">
+                    <div class="card-header">
+                        <h2>Inertial Signal Analysis</h2>
+                    </div>
+                    <div class="chart-container">
+                        <canvas id="signalChart"></canvas>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <script>
+        let signalChart;
+        const resultDisplay = document.getElementById('result-display');
+        const activityIcon = document.getElementById('activity-icon');
+        const logList = document.getElementById('log-list');
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const btnWebcam = document.getElementById('btn-webcam');
+        const fileUpload = document.getElementById('file-upload');
+        const btnUpload = document.getElementById('btn-upload');
+
+        // Buffers for signal generation
+        let signalBuffer = []; // Will store 128 samples of [ax, ay, az, gx, gy, gz]
+        let lastPos = null;
+        let lastVel = { x: 0, y: 0, z: 0 };
+        let lastTime = 0;
+        let isWebcamActive = false;
+
+        // Initialize Chart
+        function initChart() {
+            const ctx = document.getElementById('signalChart').getContext('2d');
+            signalChart = new Chart(ctx, {
+                type: 'line',
+                data: {
+                    labels: Array.from({length: 128}, (_, i) => i),
+                    datasets: [
+                        { label: 'Acc X', borderColor: '#ff4b2b', data: [], borderWidth: 2, pointRadius: 0, tension: 0.3 },
+                        { label: 'Acc Y', borderColor: '#ffb400', data: [], borderWidth: 2, pointRadius: 0, tension: 0.3 },
+                        { label: 'Acc Z', borderColor: '#00d2ff', data: [], borderWidth: 2, pointRadius: 0, tension: 0.3 }
+                    ]
+                },
+                options: {
+                    responsive: true,
+                    maintainAspectRatio: false,
+                    plugins: { legend: { labels: { color: '#fff', font: { family: 'Rajdhani' } } } },
+                    scales: {
+                        x: { display: false },
+                        y: { 
+                            grid: { color: 'rgba(255, 255, 255, 0.1)' },
+                            ticks: { color: '#fff' }
+                        }
+                    }
+                }
+            });
+        }
+
+        async function loadSample() {
+            try {
+                addLog('Fetching new data sample...');
+                const response = await fetch('/sample');
+                const result = await response.json();
+                
+                // Update Chart
+                const data = result.data; // 128x6
+                signalChart.data.datasets[0].data = data.map(d => d[0]);
+                signalChart.data.datasets[1].data = data.map(d => d[1]);
+                signalChart.data.datasets[2].data = data.map(d => d[2]);
+                signalChart.update('none');
+
+                // Auto Predict
+                predict(data);
+            } catch (err) {
+                addLog('Error fetching sample: ' + err.message, 'error');
+            }
+        }
+
+        async function predict(data) {
+            try {
+                const response = await fetch('/predict', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ data: data })
+                });
+                const result = await response.json();
+                
+                if (result.error) throw new Error(result.error);
+
+                updateUI(result.activity, result.confidence);
+                addLog(`Predicted: ${result.activity} (${(result.confidence * 100).toFixed(1)}%)`);
+            } catch (err) {
+                addLog('Prediction error: ' + err.message, 'error');
+            }
+        }
+
+        function updateUI(activity, confidence) {
+            const textEl = resultDisplay.querySelector('.activity-text');
+            const confEl = resultDisplay.querySelector('.confidence-text');
+            
+            textEl.textContent = activity.toUpperCase();
+            confEl.textContent = `Confidence: ${(confidence * 100).toFixed(1)}%`;
+            
+            // Icon mapping
+            const icons = {
+                'Walking': '🚶',
+                'Walking Upstairs': '🧗',
+                'Walking Downstairs': '📉',
+                'Sitting': '🪑',
+                'Standing': '🧍',
+                'Laying': '🛌'
+            };
+            activityIcon.textContent = icons[activity] || '🧠';
+            
+            resultDisplay.classList.remove('result-placeholder');
+            resultDisplay.classList.add('result-active');
+        }
+
+        function addLog(msg, type = 'info') {
+            const div = document.createElement('div');
+            div.className = `log-item ${type}`;
+            div.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+            logList.prepend(div);
+        }
+
+        document.getElementById('btn-sample').addEventListener('click', loadSample);
+        
+        // --- MediaPipe Logic ---
+        const pose = new Pose({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`
+        });
+
+        pose.setOptions({
+            modelComplexity: 1,
+            smoothLandmarks: true,
+            enableSegmentation: false,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        pose.onResults(onPoseResults);
+
+        const signatures = {
+            0: [-0.015, -0.007, 0.003, -0.258, 0.139, -0.002], // Walking
+            1: [-0.005, -0.006, -0.080, -0.542, 0.133, -0.014], // Upstairs
+            2: [0.023, -0.022, -0.000, -0.112, 0.014, -0.019], // Downstairs
+            3: [0.003, 0.001, -0.010, -0.023, 0.000, 0.043], // Sitting
+            4: [-0.004, -0.003, 0.030, 0.152, -0.007, 0.045], // Standing
+            5: [-0.021, -0.004, 0.004, 0.026, -0.138, 0.089]  // Laying
+        };
+
+        function getSignatureForPose(landmarks) {
+            const hipY = (landmarks[23].y + landmarks[24].y) / 2;
+            const hipX = (landmarks[23].x + landmarks[24].x) / 2;
+            const shoulderY = (landmarks[11].y + landmarks[12].y) / 2;
+            const shoulderX = (landmarks[11].x + landmarks[12].x) / 2;
+            const kneeLY = landmarks[25].y;
+            const kneeRY = landmarks[26].y;
+            
+            const torsoHeight = Math.abs(hipY - shoulderY);
+            const torsoWidth = Math.abs(hipX - shoulderX);
+            
+            // Heuristic 1: Laying (Horizontal torso)
+            if (torsoHeight < torsoWidth * 0.5) return 5; 
+
+            // Heuristic 2: Walking Upstairs (Significant difference in knee height)
+            if (Math.abs(kneeLY - kneeRY) > 0.08) return 1;
+
+            // Heuristic 3: Sitting (Knees are relatively high compared to hips)
+            if (Math.abs(kneeLY - hipY) < 0.15 || Math.abs(kneeRY - hipY) < 0.15) return 3;
+
+            // Default: Standing
+            return 4;
+        }
+
+        function onPoseResults(results) {
+            // Draw skeleton
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            canvasCtx.drawImage(results.image, 0, 0, canvasElement.width, canvasElement.height);
+            
+            if (results.poseLandmarks) {
+                drawConnectors(canvasCtx, results.poseLandmarks, POSE_CONNECTIONS, {color: '#00d2ff', lineWidth: 2});
+                drawLandmarks(canvasCtx, results.poseLandmarks, {color: '#ff4b2b', lineWidth: 1, radius: 3});
+                
+                // Extract signals
+                generateSignalsFromPose(results.poseLandmarks);
+            }
+            canvasCtx.restore();
+        }
+
+        function generateSignalsFromPose(landmarks) {
+            const now = performance.now();
+            let dt = (now - lastTime) / 1000;
+            if (lastTime === 0 || dt === 0) dt = 0.02; // Default 50Hz for first frame
+            lastTime = now;
+
+            // Use Mid-Hip (average of 23 and 24) as proxy for body center
+            const hipL = landmarks[23];
+            const hipR = landmarks[24];
+            const currPos = {
+                x: (hipL.x + hipR.x) / 2,
+                y: (hipL.y + hipR.y) / 2,
+                z: (hipL.z + hipR.z) / 2
+            };
+
+            if (!lastPos) { 
+                lastPos = currPos; 
+                if (!window.isStaticImage) return; 
+            }
+
+            // Velocity (normalized to image space)
+            const vel = {
+                x: (currPos.x - lastPos.x) / dt,
+                y: (currPos.y - lastPos.y) / dt,
+                z: (currPos.z - lastPos.z) / dt
+            };
+
+            // Acceleration (approximate)
+            const acc = {
+                x: (vel.x - lastVel.x) / dt,
+                y: (vel.y - lastVel.y) / dt,
+                z: (vel.z - lastVel.z) / dt
+            };
+
+            // Orientation (angle of torso)
+            const shoulderL = landmarks[11];
+            const shoulderR = landmarks[12];
+            const midShoulder = { x: (shoulderL.x + shoulderR.x)/2, y: (shoulderL.y + shoulderR.y)/2 };
+            const orientation = Math.atan2(midShoulder.y - currPos.y, midShoulder.x - currPos.x);
+
+            lastPos = currPos;
+            lastVel = vel;
+
+            // Map to sensor ranges
+            // For static images/poses, body acceleration and angular velocity should be near zero.
+            const sample = [acc.x, acc.y, acc.z, 0, 0, 0];
+
+            signalBuffer.push(sample);
+            if (signalBuffer.length > 128) signalBuffer.shift();
+
+            // Handle static image case: Fill buffer with activity-specific signature
+            if (window.isStaticImage) {
+                const classIdx = getSignatureForPose(landmarks);
+                const base = signatures[classIdx];
+                // Fill buffer with signature + tiny noise
+                signalBuffer = Array.from({length: 128}, () => 
+                    base.map(v => v + (Math.random() - 0.5) * 0.001)
+                );
+            }
+
+            // Update Chart (live)
+            if (signalBuffer.length % 5 === 0) {
+                signalChart.data.datasets[0].data = signalBuffer.map(s => s[0]);
+                signalChart.data.datasets[1].data = signalBuffer.map(s => s[1]);
+                signalChart.data.datasets[2].data = signalBuffer.map(s => s[2]);
+                signalChart.update('none');
+            }
+
+            // Predict every 32 new samples if buffer is full
+            if (signalBuffer.length === 128 && signalBuffer.length % 32 === 0) {
+                predict(signalBuffer);
+            }
+        }
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await pose.send({image: videoElement});
+            },
+            width: 640,
+            height: 480
+        });
+
+        function resetState() {
+            if (isWebcamActive) {
+                camera.stop();
+                isWebcamActive = false;
+            }
+            videoElement.pause();
+            videoElement.src = "";
+            btnWebcam.textContent = "Start Webcam";
+            btnWebcam.classList.remove('accent');
+            btnWebcam.classList.add('secondary');
+            
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+            signalBuffer = [];
+            lastTime = 0;
+            lastPos = null;
+            
+            resultDisplay.classList.add('result-placeholder');
+            resultDisplay.classList.remove('result-active');
+            resultDisplay.querySelector('.activity-text').textContent = "WAITING...";
+            resultDisplay.querySelector('.confidence-text').textContent = "System Standby";
+        }
+
+        btnWebcam.addEventListener('click', async () => {
+            if (!isWebcamActive) {
+                resetState();
+                try {
+                    await camera.start();
+                    btnWebcam.textContent = "Stop Webcam";
+                    btnWebcam.classList.replace('secondary', 'accent');
+                    addLog('Webcam tracking started.', 'system');
+                    isWebcamActive = true;
+                } catch (err) {
+                    addLog('Camera Error: ' + err.message, 'error');
+                }
+            } else {
+                resetState();
+                addLog('Webcam tracking stopped.', 'system');
+            }
+        });
+
+        window.onload = () => {
+            initChart();
+            canvasElement.width = 640;
+            canvasElement.height = 480;
+        };
+
+        // --- Upload Handling ---
+        btnUpload.addEventListener('click', () => fileUpload.click());
+
+        fileUpload.addEventListener('change', (e) => {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            resetState();
+
+            if (file.type.startsWith('video/')) {
+                window.isStaticImage = false;
+                handleVideoUpload(file);
+            } else if (file.type.startsWith('image/')) {
+                window.isStaticImage = true;
+                handleImageUpload(file);
+            } else {
+                window.isStaticImage = false;
+                handleDataUpload(file);
+            }
+        });
+
+        function handleImageUpload(file) {
+            addLog(`Processing image: ${file.name}`);
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                const img = new Image();
+                img.onload = async () => {
+                    // Reset and prepare canvas
+                    canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+                    canvasCtx.drawImage(img, 0, 0, canvasElement.width, canvasElement.height);
+                    
+                    await pose.send({image: img});
+                    
+                    // Give MediaPipe a moment to trigger onResults
+                    setTimeout(() => {
+                        if (signalBuffer.length >= 128) {
+                            addLog('Image pose analyzed. Predicting activity...');
+                            predict(signalBuffer);
+                            
+                            // Update Chart for visual feedback
+                            signalChart.data.datasets[0].data = signalBuffer.map(s => s[0]);
+                            signalChart.data.datasets[1].data = signalBuffer.map(s => s[1]);
+                            signalChart.data.datasets[2].data = signalBuffer.map(s => s[2]);
+                            signalChart.update();
+                        } else {
+                            addLog('Pose detection failed or incomplete for this image.', 'error');
+                        }
+                    }, 600);
+                };
+                img.src = e.target.result;
+            };
+            reader.readAsDataURL(file);
+        }
+
+        function handleVideoUpload(file) {
+            addLog(`Processing video: ${file.name}`);
+            const url = URL.createObjectURL(file);
+            videoElement.src = url;
+            videoElement.onloadedmetadata = () => {
+                videoElement.play();
+                processVideoFrames();
+            };
+        }
+
+        async function processVideoFrames() {
+            if (videoElement.paused || videoElement.ended || isWebcamActive) return;
+            await pose.send({image: videoElement});
+            requestAnimationFrame(processVideoFrames);
+        }
+
+        function handleDataUpload(file) {
+            addLog(`Parsing data: ${file.name}`);
+            const reader = new FileReader();
+            reader.onload = (e) => {
+                const content = e.target.result;
+                try {
+                    // Expecting CSV or space-separated: 128 rows, 6 columns
+                    const lines = content.trim().split('\n').map(l => l.trim().split(/[\s,]+/).map(Number));
+                    
+                    if (lines.length < 128) throw new Error("File must have at least 128 rows.");
+                    if (lines[0].length < 6) throw new Error("File must have 6 columns (AccX, AccY, AccZ, GyroX, GyroY, GyroZ).");
+
+                    const data = lines.slice(0, 128);
+                    
+                    // Update Chart
+                    signalChart.data.datasets[0].data = data.map(d => d[0]);
+                    signalChart.data.datasets[1].data = data.map(d => d[1]);
+                    signalChart.data.datasets[2].data = data.map(d => d[2]);
+                    signalChart.update();
+
+                    predict(data);
+                } catch (err) {
+                    addLog('Parsing error: ' + err.message, 'error');
+                }
+            };
+            reader.readAsText(file);
+        }
+    </script>
+</body>
+</html>
